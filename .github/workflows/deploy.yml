@@ -47,15 +47,12 @@ jobs:
         repository = os.environ["GITHUB_REPOSITORY"]
         run_id = int(os.environ["GITHUB_RUN_ID"])
         token = os.environ["GH_TOKEN"]
-        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        timezone = ZoneInfo("Asia/Shanghai")
+        today = datetime.now(timezone).date()
         page = 1
         succeeded_today = False
 
-        while True:
-            url = (
-                f"https://api.github.com/repos/{repository}/actions/workflows/"
-                f"deploy.yml/runs?per_page=100&page={page}&status=success"
-            )
+        def get_json(url):
             request = Request(
                 url,
                 headers={
@@ -66,21 +63,49 @@ jobs:
             )
             try:
                 with urlopen(request, timeout=30) as response:
-                    runs = json.load(response)["workflow_runs"]
+                    return json.load(response)
             except (HTTPError, URLError) as exc:
                 raise RuntimeError(f"Unable to check today's workflow runs: {exc}") from exc
 
+        while True:
+            url = (
+                f"https://api.github.com/repos/{repository}/actions/workflows/"
+                f"deploy.yml/runs?per_page=100&page={page}&status=success"
+            )
+            runs = get_json(url)["workflow_runs"]
             if not runs:
                 break
 
             for run in runs:
                 if int(run["id"]) == run_id:
                     continue
-                completed_at = datetime.fromisoformat(
-                    run["updated_at"].replace("Z", "+00:00")
+
+                run_started_at = datetime.fromisoformat(
+                    run["run_started_at"].replace("Z", "+00:00")
                 )
-                if completed_at.astimezone(ZoneInfo("Asia/Shanghai")).date() == today:
-                    succeeded_today = True
+                if run_started_at.astimezone(timezone).date() != today:
+                    continue
+
+                jobs_page = 1
+                while True:
+                    jobs_url = (
+                        f"https://api.github.com/repos/{repository}/actions/runs/"
+                        f"{run['id']}/jobs?per_page=100&page={jobs_page}"
+                    )
+                    jobs = get_json(jobs_url)["jobs"]
+                    for job in jobs:
+                        if any(
+                            step["name"] == "Run deployment script"
+                            and step["conclusion"] == "success"
+                            for step in job.get("steps", [])
+                        ):
+                            succeeded_today = True
+                            break
+                    if succeeded_today or len(jobs) < 100:
+                        break
+                    jobs_page += 1
+
+                if succeeded_today:
                     break
 
             if succeeded_today:
@@ -89,16 +114,16 @@ jobs:
             oldest_created_at = datetime.fromisoformat(
                 runs[-1]["created_at"].replace("Z", "+00:00")
             )
-            if oldest_created_at.astimezone(ZoneInfo("Asia/Shanghai")).date() < today:
+            if oldest_created_at.astimezone(timezone).date() < today:
                 break
             page += 1
 
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"skip={'true' if succeeded_today else 'false'}\n")
         print(
-            "A successful run already exists for today (Asia/Shanghai); skipping."
+            "A successful deployment already exists for today (Asia/Shanghai); skipping."
             if succeeded_today
-            else "No successful run exists for today (Asia/Shanghai); continuing."
+            else "No successful deployment exists for today (Asia/Shanghai); continuing."
         )
         PY
 
